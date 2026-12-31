@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased] — Open-source contributor experience
 
+- Add optional verified stable updates with automatic restart and protection
+  against repeating the same failed installation after relaunch.
+- Re-enable disabled macOS fan daemon and login item labels before bootstrap
+  when the user requests installation.
+
 - Make the fan view's Set Up action open Settings first. Show an explicit
   Enable/Reinstall Fan Control action and installation progress at the destination,
   so opening settings never requests administrator installation by itself.

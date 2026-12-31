@@ -1459,7 +1459,7 @@ fn parse_imported_config(config_text: &str) -> Result<Config, String> {
 }
 
 fn import_config(config_text: &str) -> SettingsSaveResult {
-    let config = match parse_imported_config(config_text) {
+    let mut config = match parse_imported_config(config_text) {
         Ok(config) => config,
         Err(error) => return SettingsSaveResult::failed(format!("config import failed: {error}")),
     };
@@ -1470,6 +1470,10 @@ fn import_config(config_text: &str) -> SettingsSaveResult {
             "config import failed: an update is in progress; retry after it finishes".into(),
         );
     };
+    // Imported preferences cannot grant permission to restart this installation.
+    config.menubar.auto_install_updates = peterfan_platform::config::load()
+        .menubar
+        .auto_install_updates;
     let rules = config.rules.len();
     if let Err(error) = peterfan_platform::config::save(&config) {
         return SettingsSaveResult::failed(format!("config import failed: {error}"));
@@ -3118,6 +3122,19 @@ fn main() {
                 } else if c == "installupdate" {
                     std::thread::spawn(install_update_interactive);
                     refresh_after_pending = true;
+                } else if matches!(c.as_str(), "autoinstall:on" | "autoinstall:off") {
+                    if let Some(_lease) = UpdateLease::acquire(&APP_UPDATE_IN_FLIGHT) {
+                        if let Err(error) = peterfan_platform::config::update(|cfg| {
+                            cfg.menubar.auto_install_updates = c == "autoinstall:on";
+                            Ok(())
+                        }) {
+                            report_preference_failure("automatic installation", error);
+                        }
+                    } else {
+                        *STATUS.lock().expect("status poisoned") =
+                            "Update in progress. Try again when it finishes.".into();
+                    }
+                    refresh_after_pending = true;
                 } else if let Some(value) = c.strip_prefix("updatechannel:") {
                     if let Some(channel) = UpdateChannel::parse(value) {
                         if let Some(_lease) = UpdateLease::acquire(&APP_UPDATE_IN_FLIGHT) {
@@ -3896,6 +3913,7 @@ fn build_popover(
                 || body == "installupdate"
                 || body == "toggle-login-item"
                 || body == "togglelogin"
+                || matches!(body.as_str(), "autoinstall:on" | "autoinstall:off")
                 || body.starts_with("updatechannel:")
                 || is_native_preference_command(body)
                 || body.starts_with("rules:")
@@ -4082,6 +4100,7 @@ fn open_detail_window(
                 || body == "installupdate"
                 || body == "toggle-login-item"
                 || body == "togglelogin"
+                || matches!(body.as_str(), "autoinstall:on" | "autoinstall:off")
                 || body.starts_with("updatechannel:")
                 || is_native_preference_command(body)
                 || body.starts_with("rules:")
@@ -5409,6 +5428,7 @@ fn update(app: &mut App) {
         "rules": &config.rules,
         "app_version": env!("CARGO_PKG_VERSION"),
         "update_channel": app.update_channel.as_str(),
+        "auto_install_updates": config.menubar.auto_install_updates,
         "show_cpu_core_graph": app.show_cpu_core_graph,
         "app_update_status": app_update_status,
         "update_install_result": &app.update_install_result,
@@ -6647,10 +6667,11 @@ fn run_app_update(install: bool, automatic: bool) {
     let fetched = peterfan_platform::updater::fetch_release_for_channel(channel);
     // Config imports or external edits can change channel without this lease.
     // Such a response must never be offered or installed for the new channel.
+    let preferences = peterfan_platform::config::load().menubar;
     if discard_stale_update_channel(
         &mut APP_UPDATE_STATE.lock().expect("app update state poisoned"),
         channel,
-        configured_update_channel(),
+        preferences.update_channel,
         now_unix(),
     ) {
         log_menubar_event("app update result discarded: update channel changed");
@@ -6665,6 +6686,16 @@ fn run_app_update(install: bool, automatic: bool) {
         pending_assets,
         fetched.as_ref().err().cloned(),
     );
+    // Keep manual checks read-only. Never loop on a failed or interrupted
+    // helper transaction for the same version after the app relaunches.
+    let install = install
+        || (automatic
+            && channel == UpdateChannel::Stable
+            && preferences.auto_install_updates
+            && !QUIT.load(Ordering::Acquire)
+            && fetched
+                .as_ref()
+                .is_ok_and(peterfan_platform::updater::can_auto_install));
     match fetched {
         Ok(release)
             if !peterfan_platform::updater::is_newer(
@@ -8095,8 +8126,8 @@ fn dashboard_html_with_runner_pack(
             .replace(">Install Update<", ">지금 업데이트<")
             .replace(">View Release<", ">릴리즈 보기<")
             .replace(
-                "Automatically checks every 6 hours. Failed checks retry; installation is your choice.",
-                "6시간마다 자동 확인하며, 실패하면 재시도합니다. 설치는 직접 선택합니다.",
+                "Checks every 6 hours and retries failed checks.",
+                "6시간마다 자동으로 확인하고 실패하면 재시도합니다.",
             )
             .replace("Checking your Mac…", "Mac 상태 확인 중…")
             .replace(
@@ -8805,7 +8836,7 @@ __CPU_WIDGET_SETTINGS__
 
 <div class="rail-panel" id="rail-update-panel">
 <div class="panel-title-row"><div class="panel-title">Updates</div><span class="panel-pill info" id="rail-update-pill">Ready</span></div>
-<div class="panel-copy" id="rail-update-copy">Automatically checks every 6 hours. Failed checks retry; installation is your choice.</div>
+<div class="panel-copy" id="rail-update-copy">Checks every 6 hours and retries failed checks.</div>
 <div class="health-grid" id="update-version-grid">
 <div class="health-row"><span class="health-label">Installed app</span><span class="health-value" id="update-current-version">—</span></div>
 <div class="health-row"><span class="health-label">Latest signed</span><span class="health-value" id="update-latest-version">—</span></div>
@@ -8813,6 +8844,7 @@ __CPU_WIDGET_SETTINGS__
 <div class="health-row"><span class="health-label">Last attempt</span><span class="health-value" id="update-last-attempt">—</span></div>
 <div class="health-row"><span class="health-label">Last successful check</span><span class="health-value" id="update-last-success">—</span></div>
 <div class="health-row"><span class="health-label">Next automatic check</span><span class="health-value" id="update-next-check">—</span></div>
+<label class="health-row"><span class="health-label" id="auto-install-label">Automatically install stable updates and restart PeterFan</span><input type="checkbox" id="auto-install-updates" onchange="window.ipc.postMessage(this.checked?'autoinstall:on':'autoinstall:off')"></label>
 <div class="health-row"><span class="health-label">Update channel</span><select class="update-channel-select" id="update-channel" aria-label="Update channel" onchange="changeUpdateChannel(this.value)"><option value="stable">Stable releases</option><option value="pre-release">Pre-release builds</option></select></div>
 </div>
 <div class="release-notes-card" id="update-release-notes-card" style="display:none"><div class="release-notes-title">Release Notes</div><div class="release-notes-body" id="update-release-notes">—</div></div>
@@ -10112,6 +10144,12 @@ function updateUpdateChannel(d){
   var select=document.getElementById('update-channel');
   if(!select)return;
   var channel=(d.app_update_status&&d.app_update_status.channel)||d.update_channel;
+  var autoInstall=document.getElementById('auto-install-updates');
+  if(autoInstall){
+    autoInstall.checked=d.auto_install_updates===true;
+    autoInstall.disabled=channel!=='stable'||APP_UPDATE_CHECK_PENDING||!!(d.app_update_status&&d.app_update_status.auto_check_enabled===false);
+    setText('auto-install-label',LANG==='ko'?'안정판 자동 설치 후 PeterFan 다시 시작':'Automatically install stable updates and restart PeterFan');
+  }
   select.value=channel==='pre-release'?'pre-release':'stable';
   select.disabled=APP_UPDATE_CHECK_PENDING;
   var options=select.options;

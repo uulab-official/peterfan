@@ -111,6 +111,17 @@ pub fn install(override_binary: Option<&str>, metric: &str) -> Result<(PathBuf, 
     let domain = launchctl_domain();
     let service = launchctl_service();
     let path_str = path.to_str().unwrap_or("");
+    // A disabled label cannot be bootstrapped, even with a fresh plist.
+    let enabled = std::process::Command::new("launchctl")
+        .args(["enable", &service])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !enabled.status.success() {
+        return Err(format!(
+            "Could not enable login item: {}",
+            String::from_utf8_lossy(&enabled.stderr).trim()
+        ));
+    }
     let _ = std::process::Command::new("launchctl")
         .args(["bootout", &domain, path_str])
         .stdout(std::process::Stdio::null())
@@ -133,16 +144,6 @@ pub fn install(override_binary: Option<&str>, metric: &str) -> Result<(PathBuf, 
             return Err("launchctl could not load the login item".into());
         }
     }
-    let _ = std::process::Command::new("launchctl")
-        .args(["enable", &service])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let _ = std::process::Command::new("launchctl")
-        .args(["kickstart", "-k", &service])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
     Ok((bin, path))
 }
 

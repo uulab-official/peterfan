@@ -343,6 +343,7 @@ fn install_reported(
          /usr/bin/install -m 755 '{staged_bin}' {DAEMON_BIN}\n\
          /bin/rm -f '{staged_bin}'\n\
          {plist_replacement}\
+         /bin/launchctl enable 'system/{daemon_label}'\n\
          /bin/launchctl bootstrap system '{plist_dst}'\n\
          /bin/mkdir -p /etc/newsyslog.d\n\
          /usr/bin/printf '%s' '{newsyslog}' > {newsyslog_conf}\n\

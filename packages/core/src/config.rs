@@ -529,6 +529,9 @@ pub struct MenubarConfig {
     pub random_character: bool,
     pub temperature_source: TemperatureSource,
     pub update_channel: UpdateChannel,
+    /// Opt in to installing verified stable releases on scheduled checks.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_install_updates: bool,
     /// Show the compact per-core CPU activity graph in the overview header.
     #[serde(default = "default_show_cpu_core_graph")]
     pub show_cpu_core_graph: bool,
@@ -557,6 +560,7 @@ impl Default for MenubarConfig {
             random_character: false,
             temperature_source: TemperatureSource::default(),
             update_channel: UpdateChannel::default(),
+            auto_install_updates: false,
             show_cpu_core_graph: default_show_cpu_core_graph(),
             cpu_widget: CpuWidgetConfig::default(),
             setup_prompt_dismissed: false,
@@ -607,6 +611,7 @@ impl MenubarConfig {
             && self.character == RunnerCharacter::Cat
             && !self.random_character
             && self.temperature_source == TemperatureSource::CoreAverage
+            && !self.auto_install_updates
             && self.update_channel == UpdateChannel::Stable
             && self.show_cpu_core_graph
             && self.cpu_widget.is_default()

@@ -33,6 +33,7 @@ chown root:wheel "$PLIST_DST"
 
 # Reload if already present.
 launchctl bootout system "$PLIST_DST" 2>/dev/null || true
+launchctl enable "system/$LABEL"
 launchctl bootstrap system "$PLIST_DST"
 
 echo "installed: $LABEL (running as root; logs at /var/log/peterfand.log)"

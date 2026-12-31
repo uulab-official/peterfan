@@ -356,7 +356,9 @@ after a successful check. Failed checks retry after 5 minutes, then 15 minutes,
 then hourly. An overdue check runs within 30 seconds of waking from sleep.
 Settings shows the latest check, last successful check and next scheduled check;
 manual checks are available at any time when another update action is not running.
-Background checks never install updates or open a dialog. Optional notifications
+By default, scheduled checks only notify. Enable automatic installation in
+Settings to install verified stable releases and restart PeterFan on a scheduled
+check. Manual checks and pre-release discovery remain notification-only. Optional notifications
 announce an installable newer release once per version/channel during that app run.
 See [automatic update behavior and verification limits](docs/AUTOMATIC_UPDATES.md).
 

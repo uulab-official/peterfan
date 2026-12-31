@@ -500,6 +500,14 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     }
 }
 
+/// Only offer unattended installation for final versions. A previous helper
+/// transaction for this version requires an explicit retry.
+pub fn can_auto_install(release: &ReleaseInfo) -> bool {
+    is_installable_release(release)
+        && parse_update_version(&release.version).is_some_and(|v| v.pre.is_empty())
+        && read_update_install_result().is_none_or(|receipt| receipt.version != release.version)
+}
+
 fn parse_update_version(version: &str) -> Option<semver::Version> {
     let version = version.strip_prefix('v').unwrap_or(version);
     let core_end = version.find(['-', '+']).unwrap_or(version.len());

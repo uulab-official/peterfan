@@ -1,9 +1,14 @@
 # Automatic update checks
 
-The menu-bar app checks GitHub Releases without opening a dialog or installing
-anything in the background. Installation remains an explicit action in Settings,
-the tray menu or the CLI, and keeps the existing checksum, signature, platform
-identity and macOS notarization checks.
+Scheduled GitHub checks only notify by default. In Settings, enable automatic
+installation on the stable channel to install a newer final release and restart
+PeterFan on the next scheduled check. Switching to pre-release suspends this
+preference. Manual checks never trigger installation. Importing settings leaves
+the local installation preference intact.
+
+Automatic and manual installation share the same integrity checks and restart
+helper. If the last helper receipt names the offered version, use Install Update
+to retry manually. This prevents automatic restart loops after a rollback.
 
 ## Check policy
 
