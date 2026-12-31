@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased] — Open-source contributor experience
 
+- Serialize app and fan helper installation, show disabled macOS login items
+  correctly, and discard failed staging downloads before the next update.
+- Retry public release discovery without expired GitHub credentials and keep
+  authorization headers out of the curl command line.
 - Add optional verified stable updates with automatic restart and protection
   against repeating the same failed installation after relaunch.
 - Re-enable disabled macOS fan daemon and login item labels before bootstrap

@@ -338,8 +338,24 @@ fn fetch_release_api(url: &str) -> Result<ReleaseInfo, String> {
 }
 
 fn fetch_release_body(url: &str) -> Result<Vec<u8>, String> {
+    let token = github_api_token();
+    match fetch_release_once(url, token.as_deref()) {
+        Err((401, _)) if token.is_some() => fetch_release_once(url, None),
+        result => result,
+    }
+    .map_err(|(_, message)| message)
+}
+
+fn fetch_release_once(url: &str, token: Option<&str>) -> Result<Vec<u8>, (u16, String)> {
+    use std::io::Write;
+    use std::process::Stdio;
     let mut command = std::process::Command::new("curl");
     command.args([
+        "-q",
+        "--proto",
+        "=https",
+        "--write-out",
+        "%{http_code}",
         "-sS",
         "--fail-with-body",
         "--max-time",
@@ -349,20 +365,42 @@ fn fetch_release_body(url: &str) -> Result<Vec<u8>, String> {
         "-H",
         "User-Agent: peterfan-updater",
     ]);
-    if let Some(token) = github_api_token() {
-        command.args(["-H", &format!("Authorization: Bearer {token}")]);
+    // Keep credentials out of process arguments and diagnostic messages.
+    if token.is_some() {
+        command.args(["-H", "@-"]).stdin(Stdio::piped());
     }
-    let out = command
+    let mut child = command
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .arg("--")
         .arg(url)
-        .output()
-        .map_err(|e| format!("curl not available: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "curl exited with {:?}: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| (0, format!("curl not available: {e}")))?;
+    if let (Some(token), Some(mut input)) = (token, child.stdin.take()) {
+        if let Err(error) = writeln!(input, "Authorization: Bearer {token}") {
+            drop(input);
+            let _ = child.wait_with_output();
+            return Err((0, format!("Could not prepare GitHub request: {error}")));
+        }
+    }
+    let mut out = child.wait_with_output().map_err(|e| (0, e.to_string()))?;
+    let len = out.stdout.len().saturating_sub(3);
+    let status = std::str::from_utf8(&out.stdout[len..])
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !out.status.success() || status != 200 {
+        return Err((
+            status,
+            format!(
+                "GitHub HTTP {status}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
         ));
     }
+    out.stdout.truncate(len);
     Ok(out.stdout)
 }
 
@@ -371,7 +409,7 @@ fn github_api_token() -> Option<String> {
         std::env::var(name)
             .ok()
             .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty())
+            .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
     })
 }
 
@@ -446,7 +484,7 @@ where
     assets.iter().find_map(|asset| {
         let name = asset["name"].as_str().unwrap_or_default();
         let url = asset["browser_download_url"].as_str().unwrap_or_default();
-        if matches(name) && !url.is_empty() {
+        if matches(name) && !url.is_empty() && !name.contains(['/', '\\', ':']) {
             Some(Asset {
                 name: name.to_string(),
                 url: url.to_string(),
@@ -1245,6 +1283,11 @@ fn install_target_app_bundle() -> Result<std::path::PathBuf, String> {
 /// flow this is meant to sit behind).
 #[cfg(target_os = "macos")]
 pub fn download_and_install_release(release: &ReleaseInfo) -> Result<(), String> {
+    if !is_installable_release(release) {
+        return Err(
+            "macOS update needs a release asset and checksums with GitHub SHA-256 digests".into(),
+        );
+    }
     let asset_url = release
         .asset_url
         .as_deref()
@@ -1297,11 +1340,8 @@ pub fn download_and_install_release(release: &ReleaseInfo) -> Result<(), String>
         .map_err(|error| format!("could not locate the running Windows app: {error}"))?;
     let install_dir = windows_install_directory(&executable)?;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "peterfan-update-{}-{}",
-        std::process::id(),
-        UpdateInstallResult::new("pending", &release.version, "").updated_at_unix
-    ));
+    let mut staging = UpdateStaging::create()?;
+    let tmp_dir = staging.path.as_path();
     let package_dir = tmp_dir.join("package");
     std::fs::create_dir_all(&package_dir).map_err(|e| e.to_string())?;
     let archive = tmp_dir.join(asset_name);
@@ -1391,7 +1431,7 @@ pub fn download_and_install_release(release: &ReleaseInfo) -> Result<(), String>
     let script = build_windows_apply_update_script(
         payload_dir,
         &install_dir,
-        &tmp_dir,
+        tmp_dir,
         &result_path,
         &release.version,
         &nonce,
@@ -1424,6 +1464,7 @@ pub fn download_and_install_release(release: &ReleaseInfo) -> Result<(), String>
         let _ = write_update_install_result_to(&result_path, &failed);
         return Err(format!("could not launch Windows updater: {error}"));
     }
+    staging.handed_off = true;
     Ok(())
 }
 
@@ -1603,8 +1644,8 @@ fn download_and_install_verified(
     checksum_digest: Option<&str>,
 ) -> Result<(), String> {
     let app_path = install_target_app_bundle()?;
-    let tmp_dir = std::env::temp_dir().join(format!("peterfan-update-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let mut staging = UpdateStaging::create()?;
+    let tmp_dir = staging.path.as_path();
 
     let download = tmp_dir.join(asset_name);
     download_file(asset_url, &download)?;
@@ -1620,7 +1661,9 @@ fn download_and_install_verified(
     let checksums = std::fs::read_to_string(&checksums_path).map_err(|e| e.to_string())?;
     verify_download_checksum(&checksums, asset_name, &download)?;
 
-    install_downloaded_update(&app_path, &tmp_dir, &download, asset_name, target_version)
+    install_downloaded_update(&app_path, tmp_dir, &download, asset_name, target_version)?;
+    staging.handed_off = true;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1630,17 +1673,66 @@ fn download_and_install_unchecked(
     target_version: &str,
 ) -> Result<(), String> {
     let app_path = install_target_app_bundle()?;
-    let tmp_dir = std::env::temp_dir().join(format!("peterfan-update-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let mut staging = UpdateStaging::create()?;
+    let tmp_dir = staging.path.as_path();
     let download = tmp_dir.join(asset_name);
     download_file(asset_url, &download)?;
-    install_downloaded_update(&app_path, &tmp_dir, &download, asset_name, target_version)
+    install_downloaded_update(&app_path, tmp_dir, &download, asset_name, target_version)?;
+    staging.handed_off = true;
+    Ok(())
+}
+
+/// Only the detached helper owns staging once it has successfully launched.
+/// Before that, every early return must discard downloads and extracted files.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct UpdateStaging {
+    path: std::path::PathBuf,
+    handed_off: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl UpdateStaging {
+    fn create() -> Result<Self, String> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("peterfan-update-{}-{stamp}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .map_err(|e| format!("Could not create update directory: {e}"))?;
+        Ok(Self {
+            path,
+            handed_off: false,
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for UpdateStaging {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn download_file(url: &str, destination: &std::path::Path) -> Result<(), String> {
     let status = std::process::Command::new("curl")
         .args([
+            "-q",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "-fL",
             "-sS",
             "--show-error",
@@ -1651,6 +1743,7 @@ fn download_file(url: &str, destination: &std::path::Path) -> Result<(), String>
             "-o",
         ])
         .arg(destination)
+        .arg("--")
         .arg(url)
         .status()
         .map_err(|e| e.to_string())?;

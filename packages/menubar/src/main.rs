@@ -418,6 +418,9 @@ const SETTINGS_RESULTS_MAX: usize = 32;
 /// right-click menu. GitHub checks from inside the WebView were unreliable on
 /// some Macs and could race the native installer dialog.
 static APP_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// App replacement must not interrupt installation of its bundled daemon.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 // Mock sessions must never contact release services, even from manual actions.
 static APP_UPDATE_NETWORK_ENABLED: AtomicBool = AtomicBool::new(false);
 static APP_UPDATE_NOTIFIED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -981,6 +984,10 @@ struct App {
     daemon_read: Arc<BackgroundRead<Option<serde_json::Value>>>,
     update_install_result: Option<peterfan_platform::updater::UpdateInstallResult>,
     next_update_result_refresh: Instant,
+    #[cfg(target_os = "macos")]
+    login_probe: Arc<BackgroundRead<bool>>,
+    #[cfg(target_os = "macos")]
+    login_enabled: bool,
     control_confirm_until: Option<Instant>,
 }
 
@@ -2814,6 +2821,10 @@ fn main() {
         daemon_read: Arc::new(BackgroundRead::default()),
         update_install_result: peterfan_platform::updater::read_update_install_result(),
         next_update_result_refresh: Instant::now() + Duration::from_secs(1),
+        #[cfg(target_os = "macos")]
+        login_probe: Arc::default(),
+        #[cfg(target_os = "macos")]
+        login_enabled: login_item_installed(),
         control_confirm_until: None,
     };
     if let Some(error) = runner_startup.original_error {
@@ -3164,8 +3175,12 @@ fn main() {
                     }
                     refresh_after_pending = true;
                 } else if c == "toggle-login-item" || c == "togglelogin" {
+                    #[cfg(target_os = "macos")]
+                    let probe = Arc::clone(&app.login_probe);
                     std::thread::spawn(move || {
                         let status = toggle_login_item();
+                        #[cfg(target_os = "macos")]
+                        probe.start(|| Some(login_item_installed()));
                         *STATUS.lock().expect("status poisoned") = status;
                     });
                     refresh_after_pending = true;
@@ -5067,6 +5082,23 @@ fn update(app: &mut App) {
         app.next_update_result_refresh = now + Duration::from_secs(2);
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(enabled) = app.login_probe.take() {
+            app.login_enabled = enabled;
+        }
+        if settings_visible
+            && refresh_slow_metrics
+            && !LOGIN_ITEM_TOGGLE_IN_FLIGHT.load(Ordering::Acquire)
+        {
+            app.login_probe.start(|| Some(login_item_installed()));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let login_enabled = app.login_enabled;
+    #[cfg(not(target_os = "macos"))]
+    let login_enabled = login_item_installed();
+
     if refresh_slow_metrics {
         refresh_dashboard_slow_cache(app, proc_sort, system_visible);
         app.next_dashboard_slow_refresh = now + DASHBOARD_SLOW_REFRESH;
@@ -5401,7 +5433,7 @@ fn update(app: &mut App) {
         "daemon_path": daemon_path,
         "launch_daemon_installed": launch_daemon_installed,
         "team_id": peterfan_platform::updater::EXPECTED_TEAM_ID,
-        "login_item_installed": login_item_installed(),
+        "login_item_installed": login_enabled,
         "login_item_supported": login_item_supported(),
         "active_profile": active_profile,
         "active_control_mode": active_control_mode,
@@ -6072,16 +6104,22 @@ where
 #[cfg(target_os = "macos")]
 fn install_fan_control() {
     use peterfan_platform::daemon_install::InstallOutcome;
-    // compare_exchange (not a plain store) so a second concurrent call —
-    // fired from the other window before this one's dialog even appears —
-    // finds the flag already set and bails instead of piling on a second
-    // admin-password prompt.
-    if INSTALL_FAN_CONTROL_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let Some(_install) =
+        UpdateLease::acquire(&INSTALL_IN_FLIGHT).filter(|_| !QUIT.load(Ordering::Acquire))
+    else {
+        if !INSTALL_FAN_CONTROL_IN_FLIGHT.load(Ordering::Acquire) {
+            *STATUS.lock().expect("status poisoned") =
+                "PeterFan is updating. Retry fan setup after the update.".into();
+            report_fan_control_install_stage(
+                peterfan_platform::daemon_install::InstallStage::Failed,
+            );
+            INSTALL_FAN_CONTROL_REVISION.fetch_add(1, Ordering::AcqRel);
+        }
         return;
-    }
+    };
+    let Some(fan_install) = UpdateLease::acquire(&INSTALL_FAN_CONTROL_IN_FLIGHT) else {
+        return;
+    };
     report_fan_control_install_stage(peterfan_platform::daemon_install::InstallStage::Preflight);
     let old_version = peterfan_platform::installed_daemon_version();
     let daemon_reachable = peterfan_platform::daemon_reachable();
@@ -6171,7 +6209,7 @@ fn install_fan_control() {
     } else {
         peterfan_platform::daemon_install::InstallStage::Failed
     });
-    INSTALL_FAN_CONTROL_IN_FLIGHT.store(false, Ordering::Release);
+    drop(fan_install);
     INSTALL_FAN_CONTROL_REVISION.fetch_add(1, Ordering::AcqRel);
     CONTROL_REFRESH_REQUESTED.store(true, Ordering::Release);
     notify_control_result(notification_title, ok, &message);
@@ -6290,12 +6328,17 @@ fn maybe_silently_update_stale_daemon() {
     if !daemon_can_self_update_silently(
         &old_version,
         peterfan_platform::running_daemon_version().as_deref(),
-    ) || INSTALL_FAN_CONTROL_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    ) {
         return;
     }
+    let Some(_install) =
+        UpdateLease::acquire(&INSTALL_IN_FLIGHT).filter(|_| !QUIT.load(Ordering::Acquire))
+    else {
+        return;
+    };
+    let Some(fan_install) = UpdateLease::acquire(&INSTALL_FAN_CONTROL_IN_FLIGHT) else {
+        return;
+    };
 
     log_menubar_event(&format!(
         "silently updating fan daemon v{old_version} -> v{}",
@@ -6321,7 +6364,7 @@ fn maybe_silently_update_stale_daemon() {
         Ok(InstallOutcome::DryRun(_)) => unreachable!("automatic update never uses dry-run"),
         Err(error) => (false, format!("Silent fan-control update failed: {error}")),
     };
-    INSTALL_FAN_CONTROL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    drop(fan_install);
     INSTALL_FAN_CONTROL_REVISION.fetch_add(1, Ordering::AcqRel);
     record_fan_action("silent daemon update", &message, ok);
     *STATUS.lock().expect("status poisoned") = message.clone();
@@ -6739,6 +6782,18 @@ fn run_app_update(install: bool, automatic: bool) {
             }
         }
         Ok(release) => {
+            let Some(_install) = UpdateLease::acquire(&INSTALL_IN_FLIGHT) else {
+                let message =
+                    "Fan setup is running. Retrying the update check in one minute.".to_string();
+                set_app_update_state("deferred", Some(&release), Some(message.clone()));
+                *STATUS.lock().expect("status poisoned") = message;
+                APP_UPDATE_STATE
+                    .lock()
+                    .expect("app update state poisoned")
+                    .schedule
+                    .next_check_unix = Some(now_unix().saturating_add(60));
+                return;
+            };
             set_app_update_state(
                 "downloading",
                 Some(&release),
@@ -9286,6 +9341,10 @@ function renderUpdateStatus(status){
     msg=LANG==='ko'?'모의 실행에서는 업데이트 서버에 연결하지 않습니다.':'Update services are disabled in mock mode.';
     pillText=LANG==='ko'?'꺼짐':'Disabled';
     setText('update-check-result',LANG==='ko'?'모의 실행':'mock mode');
+  } else if(phase==='deferred'){
+    msg=LANG==='ko'?'팬 제어 설정 중입니다. 1분 후 업데이트를 다시 확인합니다.':s.message;
+    pillText=LANG==='ko'?'설정 완료 대기':'Waiting for setup';
+    setText('update-check-result',LANG==='ko'?'1분 후 다시 확인':'checking again in one minute');
   } else if(phase==='channel_failed'){
     msg=s.message||(LANG==='ko'?'업데이트 채널을 저장하지 못했습니다.':'The update channel could not be saved.');
     pillText=LANG==='ko'?'저장 실패':'Save failed';
@@ -9364,7 +9423,7 @@ function renderUpdateStatus(status){
     var updateKnown=!!s.latest&&comparison<0;
     var checking=!!s.checking||phase==='checking';
     var installing=phase==='downloading'||phase==='queued';
-    var canInstall=s.auto_check_enabled!==false&&updateKnown&&s.install_ready===true&&!s.checking&&phase!=='checking'&&!installing;
+    var canInstall=phase!=='deferred'&&s.auto_check_enabled!==false&&updateKnown&&s.install_ready===true&&!s.checking&&phase!=='checking'&&!installing;
     install.style.display='';
     install.disabled=!canInstall;
     install.textContent=installing

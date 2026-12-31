@@ -18,7 +18,22 @@ pub fn plist_path() -> Option<PathBuf> {
 }
 
 pub fn is_installed() -> bool {
-    plist_path().is_some_and(|p| p.exists())
+    if !plist_path().is_some_and(|p| p.is_file()) {
+        return false;
+    }
+    // A previous launchctl disable survives a reinstall of the plist.
+    let Ok(output) = std::process::Command::new("/bin/launchctl")
+        .args(["print-disabled", &launchctl_domain()])
+        .output()
+    else {
+        return true;
+    };
+    let label = format!("\"{LABEL}\"");
+    !output.status.success()
+        || !String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.split_once("=>")
+                .is_some_and(|(key, value)| key.trim() == label && value.trim() == "disabled")
+        })
 }
 
 fn launchctl_domain() -> String {
