@@ -97,14 +97,15 @@ use peterfan_core::types::SensorSource;
 use peterfan_core::types::{Celsius, Fan, TempSensor};
 use peterfan_core::types::{SensorGroup, SensorKind};
 use peterfan_core::{HardwareProvider, SystemMonitor};
-#[cfg(any(target_os = "macos", test))]
-use runner::ease_motion_cpu as ease_runner_motion_cpu;
 #[cfg(target_os = "macos")]
-use runner::{advance_phase as advance_runner_phase, NATIVE_TICK as RUNNER_NATIVE_TICK};
+use runner::NATIVE_TOLERANCE as RUNNER_NATIVE_TOLERANCE;
+use runner::{
+    advance_phase as advance_runner_phase, ease_motion_cpu as ease_runner_motion_cpu,
+    native_next_delay as runner_native_next_delay, NATIVE_TICK as RUNNER_NATIVE_TICK,
+};
 use runner::{
     enabled as runner_enabled, frame_interval_for_character as runner_character_interval,
-    frame_interval_for_pose as runner_frame_interval_for_pose, load_band as runner_load_band,
-    load_band_with_hysteresis as runner_load_band_with_hysteresis,
+    load_band as runner_load_band, load_band_with_hysteresis as runner_load_band_with_hysteresis,
     should_animate as runner_should_animate, smooth_cpu as smooth_runner_cpu,
     uses_event_loop_timer as runner_uses_event_loop_timer, RunnerBuildError, RunnerPack,
     FRAME_COUNT as RUNNER_FRAME_COUNT, PIXEL_HEIGHT as RUNNER_PIXEL_HEIGHT,
@@ -112,11 +113,9 @@ use runner::{
 };
 #[cfg(test)]
 use runner::{
-    frame_interval as runner_frame_interval, phase_step as runner_phase_step, render_raw_frame,
-};
-#[cfg(target_os = "macos")]
-use runner::{
-    native_next_delay as runner_native_next_delay, NATIVE_TOLERANCE as RUNNER_NATIVE_TOLERANCE,
+    frame_interval as runner_frame_interval,
+    frame_interval_for_pose as runner_frame_interval_for_pose, phase_step as runner_phase_step,
+    render_raw_frame,
 };
 #[cfg(test)]
 use runner::{
@@ -2837,6 +2836,7 @@ fn main() {
 
     let mut next_metric_at = Instant::now();
     let mut next_runner_at = Instant::now();
+    let mut runner_clock = None;
     let mut next_runner_cpu_at = Instant::now() + RUNNER_CPU_REFRESH;
     let mut prewarm_popover_at = Some(Instant::now() + POPOVER_PREWARM_DELAY);
     let mut pause_clock = pause_clock::PauseClock::new(RESUME_RECOVERY_GAP);
@@ -3014,9 +3014,7 @@ fn main() {
             if app.primary_visible && runner_uses_event_loop_timer(app.display, app.reduce_motion) {
                 // A CPU spike must accelerate the runner immediately instead
                 // of waiting for the old idle-speed deadline to expire.
-                next_runner_at = next_runner_at.min(
-                    now + runner_frame_interval_for_pose(app.runner_character, app.runner_cpu_pct, app.runner_frame),
-                );
+                next_runner_at = next_runner_at.min(now + RUNNER_NATIVE_TICK);
             }
         }
         if let Some(character) = app.random_runner.next_due(
@@ -3035,15 +3033,13 @@ fn main() {
             sync_native_runner_timer(&mut app);
             #[cfg(not(target_os = "macos"))]
             {
-                next_runner_at = next_runner_at.min(
-                    now + runner_frame_interval_for_pose(app.runner_character, app.runner_cpu_pct, app.runner_frame),
-                );
+                next_runner_at = next_runner_at.min(now + RUNNER_NATIVE_TICK);
             }
         }
         if (app.primary_visible && runner_uses_event_loop_timer(app.display, app.reduce_motion)) && now >= next_runner_at {
-            animate_runner(&mut app);
-            next_runner_at =
-                now + runner_frame_interval_for_pose(app.runner_character, app.runner_cpu_pct, app.runner_frame);
+            next_runner_at = now + animate_runner(&mut app, now, &mut runner_clock);
+        } else if !app.primary_visible || app.reduce_motion || !runner_enabled(app.display) {
+            runner_clock = None;
         }
         if let Some(request) = update_health.as_mut() {
             match request.poll(now, app.tray.is_some(), app.webview_ready, env!("CARGO_PKG_VERSION")) {
@@ -5539,12 +5535,46 @@ fn update(app: &mut App) {
     }
 }
 
-fn animate_runner(app: &mut App) {
-    if !(app.primary_visible && runner_enabled(app.display)) {
-        return;
+struct RunnerClock {
+    character: RunnerCharacter,
+    last_tick: Instant,
+    motion_cpu: f32,
+    phase_us: u64,
+}
+
+// Event-loop platforms use the same elapsed-time clock as the AppKit timer.
+// Late callbacks paint only the final visible pose, without accumulating drift.
+fn animate_runner(app: &mut App, now: Instant, clock: &mut Option<RunnerClock>) -> Duration {
+    let character = app.runner_character;
+    let target = app.runner_cpu_pct;
+    if clock.as_ref().is_none_or(|c| c.character != character) {
+        *clock = Some(RunnerClock {
+            character,
+            last_tick: now,
+            motion_cpu: target,
+            phase_us: 0,
+        });
     }
-    app.runner_frame = app.runner_frame.wrapping_add(1);
-    apply_runner_icon(app);
+    let clock = clock.as_mut().expect("runner clock initialized");
+    let elapsed = now.saturating_duration_since(clock.last_tick);
+    clock.last_tick = now;
+    let cpu = ease_runner_motion_cpu(clock.motion_cpu, target, elapsed);
+    // Charge elapsed time to the pace that was on screen before this sample.
+    let (phase, frame) = advance_runner_phase(
+        character,
+        clock.phase_us,
+        elapsed.as_micros() as u64,
+        clock.motion_cpu,
+        app.runner_frame,
+    );
+    let phase = runner::retime_phase(phase, clock.motion_cpu, cpu);
+    clock.phase_us = phase;
+    clock.motion_cpu = cpu;
+    if frame != app.runner_frame {
+        app.runner_frame = frame;
+        apply_runner_icon(app);
+    }
+    runner_native_next_delay(character, phase, cpu, target, frame)
 }
 
 /// Single daemon IPC round-trip for everything the popover needs per tick —
@@ -7356,9 +7386,10 @@ fn sync_native_runner_timer(app: &mut App) {
             character,
             phase_us.load(Ordering::Relaxed),
             elapsed_us,
-            cpu_pct,
+            current_cpu,
             current_frame,
         );
+        let next_phase = runner::retime_phase(next_phase, current_cpu, cpu_pct);
         phase_us.store(next_phase, Ordering::Relaxed);
         if next_frame != current_frame {
             let current_band = band.load(Ordering::Relaxed);
@@ -8023,7 +8054,7 @@ fn runner_picker_options(lang: ResolvedLanguage) -> String {
             let value = character.as_str();
             let label = runner_character_label(lang, character);
             format!(
-                r#"<button type="button" class="character-option" role="option" aria-selected="false" data-character="{value}" onclick="chooseRunnerCharacter('{value}')" onkeydown="handleRunnerOptionKey(event)"><canvas class="runner-preview" width="{RUNNER_PIXEL_WIDTH}" height="{RUNNER_PIXEL_HEIGHT}" data-runner-preview="{value}" aria-hidden="true"></canvas><span class="character-option-label">{label}</span><span class="character-option-check" aria-hidden="true"></span></button>"#
+                r#"<button type="button" class="character-option" role="option" aria-selected="false" data-character="{value}" onpointerenter="previewRunnerOption(this)" onpointerleave="leaveRunnerOption(this)" onfocus="previewRunnerOption(this)" onblur="leaveRunnerOption(this)" onclick="chooseRunnerCharacter('{value}')" onkeydown="handleRunnerOptionKey(event)"><canvas class="runner-preview" width="{RUNNER_PIXEL_WIDTH}" height="{RUNNER_PIXEL_HEIGHT}" data-runner-preview="{value}" aria-hidden="true"></canvas><span class="character-option-label">{label}</span><span class="character-option-check" aria-hidden="true"></span></button>"#
             )
         })
         .join("")
@@ -10999,7 +11030,7 @@ function paintRunnerPreview(canvas,character,frame,band){
         image.data[offset]=255;image.data[offset+1]=255;image.data[offset+2]=255;image.data[offset+3]=a;
       }
     }
-    if(RUNNER_PREVIEW_IMAGES.size>=128)RUNNER_PREVIEW_IMAGES.clear();
+    if(RUNNER_PREVIEW_IMAGES.size>=128)RUNNER_PREVIEW_IMAGES.delete(RUNNER_PREVIEW_IMAGES.keys().next().value);
     RUNNER_PREVIEW_IMAGES.set(alpha,image);
   }
   ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -11010,9 +11041,27 @@ function runnerPreviewInterval(cpu,frame,character){
   var load=Number.isFinite(sample)?Math.max(0,Math.min(100,sample))/100:0;
   return Math.round(20+160*Math.pow(1-load,1.6));
 }
+// The picker shares the selected runner's clock. No per-row polling or IPC.
+var RUNNER_ACTIVE_OPTION=null;
+function previewRunnerOption(option){
+  if(option===RUNNER_ACTIVE_OPTION)return;
+  if(RUNNER_ACTIVE_OPTION)leaveRunnerOption(RUNNER_ACTIVE_OPTION);
+  if(!option||!runnerPreviewCanAnimate())return;
+  RUNNER_ACTIVE_OPTION=option;
+  paintRunnerOption(RUNNER_PREVIEW_STATE.frame);
+}
+function paintRunnerOption(frame){
+  var option=RUNNER_ACTIVE_OPTION;
+  if(option)paintRunnerPreview(option.querySelector('canvas'),option.dataset.character,frame,0);
+}
+function leaveRunnerOption(option){
+  if(!option||option!==RUNNER_ACTIVE_OPTION)return;
+  paintRunnerOption(1);
+  RUNNER_ACTIVE_OPTION=null;
+}
 function runnerPreviewCanAnimate(){
   var state=RUNNER_PREVIEW_STATE;
-  return state&&state.canvas&&state.visible&&!document.hidden
+  return state&&state.canvas&&state.visible&&!state.reduced&&!document.hidden
     &&railView()==='settings'
     &&!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
@@ -11021,23 +11070,31 @@ function scheduleRunnerPreview(){
   if(!runnerPreviewCanAnimate()||state.timer)return;
   var changing=Math.abs(state.cpu-state.motionCpu)>=0.1;
   var remaining=runnerPreviewInterval(state.motionCpu,state.frame,state.character)-state.phaseMs;
-  var delay=Math.max(1,Math.min(changing?30:Infinity,remaining));
+  var sinceTick=Math.max(0,performance.now()-state.lastTick);
+  var delay=Math.max(1,Math.min(changing?20:Infinity,remaining)-sinceTick);
   state.timer=setTimeout(function(){
     state.timer=null;
     if(!runnerPreviewCanAnimate())return;
     var now=performance.now(),elapsed=Math.max(0,now-state.lastTick);
     state.lastTick=now;
     if(elapsed>1000){elapsed=0;state.phaseMs=0;}
+    var oldInterval=runnerPreviewInterval(state.motionCpu,state.frame,state.character);
+    var oldFrame=state.frame,oldBand=state.band;
     var delta=state.cpu-state.motionCpu;
     state.motionCpu=Math.abs(delta)<0.1?state.cpu:
       state.motionCpu+delta*(1-Math.exp(-elapsed/(delta>0?75:300)));
+    var interval=runnerPreviewInterval(state.motionCpu,state.frame,state.character);
     state.phaseMs+=elapsed;
-    while(state.phaseMs>=runnerPreviewInterval(state.motionCpu,state.frame,state.character)){
-      state.phaseMs-=runnerPreviewInterval(state.motionCpu,state.frame,state.character);
+    while(state.phaseMs>=oldInterval){
+      state.phaseMs-=oldInterval;
       state.frame=(state.frame+1)%8;
     }
+    state.phaseMs=state.phaseMs*interval/oldInterval;
     state.band=runnerPreviewBandWithHysteresis(state.cpu,state.band);
-    paintRunnerPreview(state.canvas,state.character,state.frame,state.band);
+    if(oldFrame!==state.frame||oldBand!==state.band){
+      paintRunnerPreview(state.canvas,state.character,state.frame,state.band);
+      paintRunnerOption(state.frame);
+    }
     scheduleRunnerPreview();
   },delay);
 }
@@ -11064,10 +11121,19 @@ function setRunnerPreviewVisibility(visible){
   if(!state)return;
   state.visible=!!visible;
   if(!visible){
+    leaveRunnerOption(RUNNER_ACTIVE_OPTION);
     if(state.timer){clearTimeout(state.timer);state.timer=null;}
     return;
   }
-  if(!state.timer){state.lastTick=performance.now();scheduleRunnerPreview();}
+  if(!state.timer){
+    state.lastTick=performance.now();
+    if(state.reduced||window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+      state.frame=0;state.phaseMs=0;
+      paintRunnerPreview(state.canvas,state.character,0,state.band);
+      return;
+    }
+    scheduleRunnerPreview();
+  }
 }
 function seedRunnerPreview(cpu){
   var state=RUNNER_PREVIEW_STATE;
@@ -11092,6 +11158,14 @@ function refreshRunnerPreviewMotionPreference(){
   var state=RUNNER_PREVIEW_STATE;
   if(state.timer){clearTimeout(state.timer);state.timer=null;}
   state.lastTick=performance.now();
+  if(document.hidden||!state.visible)return;
+  if(!runnerPreviewCanAnimate()){
+    leaveRunnerOption(RUNNER_ACTIVE_OPTION);
+    state.frame=0;
+    state.phaseMs=0;
+    paintRunnerPreview(state.canvas,state.character,0,state.band);
+    return;
+  }
   scheduleRunnerPreview();
 }
 document.addEventListener('visibilitychange',refreshRunnerPreviewMotionPreference);
@@ -11121,6 +11195,7 @@ function positionRunnerCharacterMenu(){
   menu.style.top=Math.round(top)+'px';
 }
 function closeRunnerCharacterMenu(returnFocus){
+  leaveRunnerOption(RUNNER_ACTIVE_OPTION);
   var trigger=document.getElementById('runner-character-select');
   var menu=document.getElementById('runner-character-menu');
   if(!trigger||!menu)return;
@@ -11196,6 +11271,10 @@ function updateMenubarDisplay(d){
   if(canonicalPackChanged){
     RUNNER_SELECTED_PREVIEW=d.runner_selected_preview;
     RUNNER_SELECTED_PREVIEW_CHARACTER=character;
+  }
+  if(!!d.runner_reduce_motion!==!!RUNNER_PREVIEW_STATE.reduced){
+    RUNNER_PREVIEW_STATE.reduced=!!d.runner_reduce_motion;
+    refreshRunnerPreviewMotionPreference();
   }
   var characterSelect=document.getElementById('runner-character-select');
   var selection=d.runner_random?'random':character;

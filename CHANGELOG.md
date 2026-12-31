@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased] — Open-source contributor experience
 
+- Preserve runner stride progress during CPU changes, compensate for late
+  tray callbacks and animate the hovered or keyboard-focused picker option
+  with the existing preview clock. Respect reduced motion in both views.
 - Serialize app and fan helper installation, show disabled macOS login items
   correctly, and discard failed staging downloads before the next update.
 - Retry public release discovery without expired GitHub credentials and keep

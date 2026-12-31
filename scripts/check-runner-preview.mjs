@@ -67,7 +67,10 @@ assert.equal(allocations, 1, 'repeated alpha frames must reuse decoded image dat
 assert.ok(context.runnerPreviewInterval(95,0) <= 35, 'busy preview must visibly sprint');
 const poseBefore = context.RUNNER_PREVIEW_STATE.frame;
 context.setRunnerPreviewCpu(95);
-advance(240);
+// A spike near the end of an idle pose must not replay idle time at sprint speed.
+advance(10);
+assert.equal(context.RUNNER_PREVIEW_STATE.frame, (poseBefore + 1) % 8, 'spike skipped poses');
+advance(230);
 assert.ok(context.RUNNER_PREVIEW_STATE.motionCpu > 90, 'preview acceleration lags the CPU spike');
 assert.notEqual(context.RUNNER_PREVIEW_STATE.frame, poseBefore, 'spike must advance the pose');
 context.setRunnerPreviewVisibility(false);

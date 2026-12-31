@@ -5,7 +5,6 @@ use peterfan_core::config::{MenubarDisplay, RunnerCharacter};
 pub(crate) const FRAME_COUNT: u8 = 8;
 pub(crate) const MIN_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) const MAX_INTERVAL: Duration = Duration::from_millis(180);
-#[cfg(target_os = "macos")]
 pub(crate) const NATIVE_TICK: Duration = MIN_INTERVAL;
 #[cfg(target_os = "macos")]
 pub(crate) const NATIVE_TOLERANCE: Duration = Duration::from_millis(3);
@@ -108,9 +107,20 @@ pub(crate) fn phase_step(phase_us: u64, tick_us: u64, cpu_pct: f32, frame: u8) -
     }
 }
 
+/// Carry the fraction of the pose already shown across a change of pace.
+/// For example, 90 ms into a 180 ms pose becomes 10 ms into a 20 ms pose,
+/// not four completed poses. Only newly elapsed time can advance the cycle.
+pub(crate) fn retime_phase(phase_us: u64, previous: f32, current: f32) -> u64 {
+    if phase_us == 0 || previous == current {
+        return phase_us;
+    }
+    let old = frame_interval(previous).as_micros() as u64;
+    let new = frame_interval(current).as_micros() as u64;
+    phase_us.min(old - 1) * new / old
+}
+
 /// Consume real elapsed time, including late callbacks, in chronological pose order.
 /// A suspended app resumes its current pose instead of replaying stale animation.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn advance_phase(
     character: RunnerCharacter,
     phase_us: u64,
@@ -132,7 +142,6 @@ pub(crate) fn advance_phase(
     (remaining, pose)
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn native_next_delay(
     character: RunnerCharacter,
     phase_us: u64,
@@ -140,15 +149,16 @@ pub(crate) fn native_next_delay(
     target_cpu_pct: f32,
     frame: u8,
 ) -> Duration {
-    if (target_cpu_pct - motion_cpu_pct).abs() >= 0.1 {
-        return NATIVE_TICK;
-    }
     let interval_us = frame_interval_for_pose(character, motion_cpu_pct, frame).as_micros() as u64;
     let remaining_us = interval_us.saturating_sub(phase_us.min(interval_us));
-    Duration::from_micros(remaining_us.max(1_000))
+    let until_pose = Duration::from_micros(remaining_us.max(1_000));
+    if (target_cpu_pct - motion_cpu_pct).abs() >= 0.1 {
+        until_pose.min(NATIVE_TICK)
+    } else {
+        until_pose
+    }
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn ease_motion_cpu(current: f32, target: f32, tick: Duration) -> f32 {
     let current = finite_cpu(current);
     let target = finite_cpu(target);
